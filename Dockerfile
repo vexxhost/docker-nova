@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Atmosphere-Rebuild-Time: 2024-12-17T01:27:44Z
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2024.1@sha256:dec72bd91f4deccf7ba98771f54730f2f8134d372cd9d6a5706b38bd1631d3c8 AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2024.1@sha256:17913e4ad21ac4340e804237fe3641849795c2ce09111ea0f8bb8db41349645d AS build
 RUN --mount=type=bind,from=nova,source=/,target=/src/nova,readwrite \
     --mount=type=bind,from=nova-scheduler-filters,source=/,target=/src/nova-scheduler-filters,readwrite <<EOF bash -xe
 uv pip install \
