@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 VEXXHOST, Inc.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2025.2@sha256:281120142a9aa6f56b8d40b082fbcaeabfb8b59613b0b2bc70622ae652a4514c AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2025.2@sha256:a12c2d51061e403d058df3cf2d5ce48e757740f7dfd590de7eeefdfdb3439ecf AS build
 ARG NOVA_VERSION=32.2.1+a8e.2.3
 RUN --mount=type=bind,from=nova-scheduler-filters,source=/,target=/src/nova-scheduler-filters,readwrite <<EOF bash -xe
 uv pip install \
