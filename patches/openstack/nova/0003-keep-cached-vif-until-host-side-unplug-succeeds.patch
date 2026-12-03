@@ -1,0 +1,183 @@
+From a263d5565589164f4c52963d4b1494470e807962 Mon Sep 17 00:00:00 2001
+From: Dong Ma <winterma.dong@gmail.com>
+Date: Wed, 13 May 2026 15:41:59 +0800
+Subject: [PATCH] UPSTREAM: <carry>: Keep cached VIF until host-side unplug
+ succeeds
+
+Nova currently removes a VIF from instance_info_cache when a
+targeted network-changed refresh sees Neutron no longer associates
+the port with the instance. If the port disappears before instance
+delete, compute then destroys the guest with no cached VIF and
+cannot call os-vif unplug for the host-side interface. That leaves
+stale OVS Interface rows.
+
+Keep the VIF during targeted network-changed handling. The compute
+service already removes it on the network-vif-deleted path after
+detach succeeds, so move the cache update after the virt detach.
+This also leaves the VIF available for later cleanup or instance
+delete if detach fails transiently.
+
+Closes-Bug: #2151837
+Change-Id: I678318f5021a70b0385f9c86e34a40306a725522
+Signed-off-by: Dong Ma <winterma.dong@gmail.com>
+(cherry picked from commit a15707e67942f303f3903153bf16ce0dbd0ff557)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ nova/compute/manager.py                     |  8 +++--
+ nova/network/neutron.py                     | 15 +++++----
+ nova/tests/unit/compute/test_compute_mgr.py | 34 ++++++++++++++++-----
+ nova/tests/unit/network/test_neutron.py     | 12 +++++---
+ 4 files changed, 48 insertions(+), 21 deletions(-)
+
+diff --git a/nova/compute/manager.py b/nova/compute/manager.py
+index b9eb16fac5..99d8628ad8 100644
+--- a/nova/compute/manager.py
++++ b/nova/compute/manager.py
+@@ -11632,9 +11632,6 @@ class ComputeManager(manager.Manager):
+                          'rp_uuid': rps,
+                          'server_uuid': instance.uuid})
+ 
+-                del network_info[index]
+-                neutron.update_instance_cache_with_nw_info(
+-                    self.network_api, context, instance, nw_info=network_info)
+                 try:
+                     self.driver.detach_interface(context, instance, vif)
+                 except NotImplementedError:
+@@ -11652,6 +11649,11 @@ class ComputeManager(manager.Manager):
+                             "port_id=%(port_id)s, reason: %(msg)s",
+                             {'port_id': deleted_vif_id, 'msg': ex},
+                             instance=instance)
++                    break
++
++                del network_info[index]
++                neutron.update_instance_cache_with_nw_info(
++                    self.network_api, context, instance, nw_info=network_info)
+                 break
+ 
+     @wrap_instance_event(prefix='compute')
+diff --git a/nova/network/neutron.py b/nova/network/neutron.py
+index 93ce347cb5..159a13e9f2 100644
+--- a/nova/network/neutron.py
++++ b/nova/network/neutron.py
+@@ -3549,16 +3549,19 @@ class API:
+                                   'for port %s.', refresh_vif_id,
+                                   instance=instance)
+                 else:
+-                    # This port is no longer associated with the instance, so
+-                    # simply remove it from the nw_info cache.
+-                    for index, vif in enumerate(nw_info):
++                    # This port is no longer associated with the instance in
++                    # Neutron, but the compute still needs the cached VIF
++                    # model to unplug the host-side interface when handling a
++                    # network-vif-deleted event or deleting the instance.
++                    for vif in nw_info:
+                         if vif['id'] == refresh_vif_id:
+                             LOG.info('Port %s from network info_cache is no '
+                                      'longer associated with instance in '
+-                                     'Neutron. Removing from network '
+-                                     'info_cache.', refresh_vif_id,
++                                     'Neutron. Keeping it in network '
++                                     'info_cache until detach or instance '
++                                     'delete cleanup can unplug it.',
++                                     refresh_vif_id,
+                                      instance=instance)
+-                            del nw_info[index]
+                             break
+                 return nw_info
+             # else there is no existing cache and we need to build it
+diff --git a/nova/tests/unit/compute/test_compute_mgr.py b/nova/tests/unit/compute/test_compute_mgr.py
+index c8a23351fb..6f6c4ee3e7 100644
+--- a/nova/tests/unit/compute/test_compute_mgr.py
++++ b/nova/tests/unit/compute/test_compute_mgr.py
+@@ -5747,8 +5747,7 @@ class ComputeManagerUnitTestCase(test.NoDBTestCase,
+         def do_test(detach_interface, update_instance_cache_with_nw_info):
+             self.compute._process_instance_vif_deleted_event(
+                 self.context, inst_obj, vif['id'])
+-            update_instance_cache_with_nw_info.assert_called_once_with(
+-                self.compute.network_api, self.context, inst_obj, nw_info=[])
++            update_instance_cache_with_nw_info.assert_not_called()
+             detach_interface.assert_called_once_with(
+                 self.context, inst_obj, vif)
+             # LOG.log should have been called with a DEBUG level message.
+@@ -5757,6 +5756,31 @@ class ComputeManagerUnitTestCase(test.NoDBTestCase,
+ 
+         do_test()
+ 
++    @mock.patch('nova.compute.manager.LOG.log')
++    def test_process_instance_vif_deleted_event_detach_failure_keeps_cache(
++            self, mock_log):
++        """The cached VIF is needed for a later instance delete to unplug."""
++        vif = fake_network_cache_model.new_vif()
++        nw_info = network_model.NetworkInfo([vif])
++        info_cache = objects.InstanceInfoCache(network_info=nw_info,
++                                               instance_uuid=uuids.instance)
++        inst_obj = objects.Instance(id=3, uuid=uuids.instance,
++                                    info_cache=info_cache)
++
++        @mock.patch.object(manager.neutron,
++                           'update_instance_cache_with_nw_info')
++        @mock.patch.object(self.compute.driver, 'detach_interface',
++                           side_effect=exception.HypervisorUnavailable())
++        def do_test(detach_interface, update_instance_cache_with_nw_info):
++            self.compute._process_instance_vif_deleted_event(
++                self.context, inst_obj, vif['id'])
++            update_instance_cache_with_nw_info.assert_not_called()
++            detach_interface.assert_called_once_with(
++                self.context, inst_obj, vif)
++            self.assertEqual(logging.WARNING, mock_log.call_args[0][0])
++
++        do_test()
++
+     def test_power_update(self):
+         instance = objects.Instance(self.context)
+         instance.uuid = uuids.instance
+@@ -6078,11 +6102,7 @@ class ComputeManagerUnitTestCase(test.NoDBTestCase,
+             get_instance_nw_info.assert_called_once_with(self.context,
+                                                          instances[0],
+                                                          refresh_vif_id='tag1')
+-            update_instance_cache_with_nw_info.assert_called_once_with(
+-                                                   self.compute.network_api,
+-                                                   self.context,
+-                                                   instances[1],
+-                                                   nw_info=[vif1])
++            update_instance_cache_with_nw_info.assert_not_called()
+             detach_interface.assert_called_once_with(self.context,
+                                                      instances[1], vif2)
+             _process_instance_event.assert_called_once_with(instances[2],
+diff --git a/nova/tests/unit/network/test_neutron.py b/nova/tests/unit/network/test_neutron.py
+index 686156e474..4641574b5e 100644
+--- a/nova/tests/unit/network/test_neutron.py
++++ b/nova/tests/unit/network/test_neutron.py
+@@ -10058,10 +10058,10 @@ class TestGetInstanceNetworkInfo(test.NoDBTestCase):
+         self.assertIsNotNone(new_vif)
+         self.assertFalse(new_vif['active'])
+ 
+-    def test_get_nw_info_refresh_vif_id_remove_vif(self):
++    def test_get_nw_info_refresh_vif_id_preserves_missing_vif(self):
+         """Tests that a network-changed event occurred on a single port
+-        which is already in the cache but not in the current list of ports
+-        for the instance, so it's removed from the cache.
++        which is already in the cache but not in the current list of ports for
++        the instance, so it is kept for detach or delete cleanup.
+         """
+         # The cache has two existing VIFs.
+         self.instance.info_cache = self._get_fake_info_cache(
+@@ -10075,11 +10075,13 @@ class TestGetInstanceNetworkInfo(test.NoDBTestCase):
+                 new_callable=mock.NonCallableMock):
+             nwinfo = self.api._get_instance_nw_info(
+                 self.context, self.instance, refresh_vif_id=uuids.removed_port)
+-        # Assert that only the old port is still in the cache.
++        # Assert that both ports are still in the cache. The removed port is
++        # preserved so compute can still unplug it if a network-vif-deleted
++        # event arrives or the instance is deleted.
+         old_vif = self._get_vif_in_cache(nwinfo, uuids.old_port)
+         self.assertIsNotNone(old_vif)
+         removed_vif = self._get_vif_in_cache(nwinfo, uuids.removed_port)
+-        self.assertIsNone(removed_vif)
++        self.assertIsNotNone(removed_vif)
+ 
+     def test_get_instance_nw_info_force_refresh(self):
+         """Tests a full refresh of the instance info cache using information
+-- 
+2.43.0
+
