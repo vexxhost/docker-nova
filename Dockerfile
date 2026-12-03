@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 FROM ghcr.io/vexxhost/openstack-venv-builder:2025.2@sha256:a12c2d51061e403d058df3cf2d5ce48e757740f7dfd590de7eeefdfdb3439ecf AS build
-ARG NOVA_VERSION=32.2.1+a8e.2.3
-RUN --mount=type=bind,from=nova-scheduler-filters,source=/,target=/src/nova-scheduler-filters,readwrite <<EOF bash -xe
+RUN --mount=type=bind,from=nova,source=/,target=/src/nova,readwrite \
+    --mount=type=bind,from=nova-scheduler-filters,source=/,target=/src/nova-scheduler-filters,readwrite <<EOF bash -xe
 uv pip install \
     --constraint /upper-constraints.txt \
-        "nova==${NOVA_VERSION}" \
+        /src/nova \
         /src/nova-scheduler-filters \
         python-ironicclient \
         storpool \

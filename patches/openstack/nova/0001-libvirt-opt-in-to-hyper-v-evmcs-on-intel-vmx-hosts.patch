@@ -1,0 +1,397 @@
+From 18395c2c06afcce932c22b3c8601230403e77c9d Mon Sep 17 00:00:00 2001
+From: Yaguang Tang <heut2008@gmail.com>
+Date: Thu, 17 Sep 2026 13:39:07 +0000
+Subject: [PATCH] UPSTREAM: <carry>: libvirt: opt in to Hyper-V eVMCS on Intel
+ VMX hosts
+
+Windows guests running nested Hyper-V for VBS/HVCI cannot currently
+request the eVMCS enlightenment. Add hw_hyperv_evmcs image metadata
+and require HW_CPU_X86_INTEL_VMX in Placement when it is enabled.
+Keep the default disabled and enable the libvirt feature only for
+Windows guests that request it.
+
+Adapt upstream review 995620 and extend regression coverage for explicit
+disable, non-Windows guests, metadata compatibility, and scheduling on
+hosts without the required trait.
+
+Signed-off-by: Yaguang Tang <heut2008@gmail.com>
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+Generated-By: Atlas
+Change-Id: I60da4e6883b711126026fc73aa15c0d7354fb306
+(cherry picked from commit f862b716dd8305eb59a822c3f4f72e30354eb5b5)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 7c3bccf09d3d263ae1b4d4090b6f0d5ba98802bc)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 99b453d8386f6c47560598f315a2ec021debb16e)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+Conflicts:
+        doc/notification_samples/common_payloads/ImageMetaPropsPayload.json
+        nova/notifications/objects/image.py
+        nova/objects/image_meta.py
+        nova/tests/functional/libvirt/test_report_cpu_traits.py
+        nova/tests/functional/notification_sample_tests/test_instance.py
+        nova/tests/unit/notifications/objects/test_notification.py
+        nova/tests/unit/objects/test_image_meta.py
+        nova/tests/unit/objects/test_objects.py
+        nova/tests/unit/virt/libvirt/test_driver.py
+
+On this branch hw_hyperv_evmcs keeps ImageMetaProps 1.44 and
+ImageMetaPropsPayload 1.20 (1.43/1.19 reserved for upstream
+'amd-sev-snp'), as in the previously carried version.
+
+(cherry picked from commit 17731a44a9464f9149a6afdbf7550df7717c016e)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+
+Object version rule: hw_hyperv_evmcs uses the next ImageMetaProps /
+ImageMetaPropsPayload version after the latest upstream one on master
+at the time the carry was first added to this branch, and then never
+changes, because upstream never bumps object versions on stable
+branches. On this branch that is 1.44 / 1.20, as shipped; 1.43 / 1.19
+stay reserved for upstream 'amd-sev-snp', which exists only on master
+and newer branches.
+---
+ .../ImageMetaPropsPayload.json                |  2 +-
+ .../admin/configuration/hypervisor-kvm.rst    |  8 +++++
+ nova/notifications/objects/image.py           |  4 ++-
+ nova/objects/image_meta.py                    |  9 +++++-
+ nova/scheduler/utils.py                       |  3 ++
+ .../libvirt/test_report_cpu_traits.py         | 30 +++++++++++++++++
+ .../test_instance.py                          |  4 +--
+ .../objects/test_notification.py              |  2 +-
+ nova/tests/unit/objects/test_image_meta.py    | 12 +++++++
+ nova/tests/unit/objects/test_objects.py       |  2 +-
+ nova/tests/unit/scheduler/test_utils.py       | 27 ++++++++++++++++
+ nova/tests/unit/virt/libvirt/test_driver.py   | 32 +++++++++++++++++--
+ nova/virt/libvirt/driver.py                   |  1 +
+ ...evmcs-on-intel-hosts-b59cf1590c20ce0a.yaml |  7 ++++
+ 14 files changed, 133 insertions(+), 10 deletions(-)
+ create mode 100644 releasenotes/notes/libvirt-enable-evmcs-on-intel-hosts-b59cf1590c20ce0a.yaml
+
+diff --git a/doc/notification_samples/common_payloads/ImageMetaPropsPayload.json b/doc/notification_samples/common_payloads/ImageMetaPropsPayload.json
+index 96ee82e503..41f2a341a2 100644
+--- a/doc/notification_samples/common_payloads/ImageMetaPropsPayload.json
++++ b/doc/notification_samples/common_payloads/ImageMetaPropsPayload.json
+@@ -4,5 +4,5 @@
+         "hw_architecture": "x86_64"
+     },
+     "nova_object.name": "ImageMetaPropsPayload",
+-    "nova_object.version": "1.18"
++    "nova_object.version": "1.20"
+ }
+diff --git a/doc/source/admin/configuration/hypervisor-kvm.rst b/doc/source/admin/configuration/hypervisor-kvm.rst
+index fdadde32f9..ed0804068b 100644
+--- a/doc/source/admin/configuration/hypervisor-kvm.rst
++++ b/doc/source/admin/configuration/hypervisor-kvm.rst
+@@ -383,6 +383,14 @@ See `the KVM documentation
+ <https://www.linux-kvm.org/page/Nested_Guests#Limitations>`_ for more
+ information on these limitations.
+ 
++Hyper-V enlightened VMCS
++~~~~~~~~~~~~~~~~~~~~~~~~
++
++For Windows guests on Intel hosts, Hyper-V enlightened VMCS (eVMCS) can be
++enabled by setting the ``hw_hyperv_evmcs=true`` image property. Nova adds the
++``HW_CPU_X86_INTEL_VMX`` trait to the scheduler request, ensuring it selects
++only compatible Intel VMX compute hosts for builds and migrations.
++
+ 
+ KVM performance tweaks
+ ----------------------
+diff --git a/nova/notifications/objects/image.py b/nova/notifications/objects/image.py
+index b13c18fe8d..73998c3b74 100644
+--- a/nova/notifications/objects/image.py
++++ b/nova/notifications/objects/image.py
+@@ -136,7 +136,9 @@ class ImageMetaPropsPayload(base.NotificationPayloadBase):
+     # Version 1.16: Added 'hw_sound_model' field
+     # Version 1.17: Added 'hw_usb_model' and 'hw_redirected_usb_ports' fields
+     # Version 1.18: Added 'hw_mem_encryption_model' field
+-    VERSION = '1.18'
++    # Version 1.19: Reserved for upstream 'amd-sev-snp' support
++    # Version 1.20: Added 'hw_hyperv_evmcs' field
++    VERSION = '1.20'
+ 
+     # NOTE(efried): This logic currently relies on all of the fields of
+     # ImageMetaProps being initialized with no arguments. See the docstring.
+diff --git a/nova/objects/image_meta.py b/nova/objects/image_meta.py
+index caa9c0f8b9..8c653af598 100644
+--- a/nova/objects/image_meta.py
++++ b/nova/objects/image_meta.py
+@@ -201,15 +201,19 @@ class ImageMetaProps(base.NovaObject):
+     # Version 1.40: Added 'hw_sound_model' field
+     # Version 1.41: Added 'hw_usb_model' and 'hw_redirected_usb_ports' fields
+     # Version 1.42: Added 'hw_mem_encryption_model' field
++    # Version 1.43: Reserved for upstream 'amd-sev-snp' support
++    # Version 1.44: Added 'hw_hyperv_evmcs' field
+ 
+     # NOTE(efried): When bumping this version, the version of
+     # ImageMetaPropsPayload must also be bumped. See its docstring for details.
+-    VERSION = '1.42'
++    VERSION = '1.44'
+ 
+     def obj_make_compatible(self, primitive, target_version):  # noqa: C901
+         super(ImageMetaProps, self).obj_make_compatible(primitive,
+                                                         target_version)
+         target_version = versionutils.convert_version_to_tuple(target_version)
++        if target_version < (1, 44):
++            primitive.pop('hw_hyperv_evmcs', None)
+         if target_version < (1, 42):
+             primitive.pop('hw_mem_encryption_model', None)
+         if target_version < (1, 41):
+@@ -388,6 +392,9 @@ class ImageMetaProps(base.NovaObject):
+         # This indicates the guest needs stateless firmware
+         'hw_firmware_stateless': fields.FlexibleBooleanField(),
+ 
++        # boolean - enable the Hyper-V enlightened VMCS feature
++        'hw_hyperv_evmcs': fields.FlexibleBooleanField(),
++
+         # name of the input bus type to use, e.g. usb, virtio
+         'hw_input_bus': fields.InputBusField(),
+ 
+diff --git a/nova/scheduler/utils.py b/nova/scheduler/utils.py
+index 58a52ab02d..132827dca9 100644
+--- a/nova/scheduler/utils.py
++++ b/nova/scheduler/utils.py
+@@ -266,6 +266,9 @@ class ResourceRequest(object):
+             # supported in image traits
+             self._add_trait(trait, 'required')
+ 
++        if image.properties.get('hw_hyperv_evmcs', False):
++            self._add_trait(os_traits.HW_CPU_X86_INTEL_VMX, 'required')
++
+     def _translate_secure_boot_request(self, flavor, image):
+         sb_policy = hardware.get_secure_boot_constraint(flavor, image)
+         if sb_policy != obj_fields.SecureBoot.REQUIRED:
+diff --git a/nova/tests/functional/libvirt/test_report_cpu_traits.py b/nova/tests/functional/libvirt/test_report_cpu_traits.py
+index bfc42f0df6..435bc623c0 100644
+--- a/nova/tests/functional/libvirt/test_report_cpu_traits.py
++++ b/nova/tests/functional/libvirt/test_report_cpu_traits.py
+@@ -18,6 +18,7 @@ import contextlib
+ import os.path
+ from unittest import mock
+ 
++import ddt
+ import os_resource_classes as orc
+ import os_traits as ost
+ from oslo_utils import versionutils
+@@ -156,6 +157,35 @@ class LibvirtReportTraitsTests(LibvirtReportTraitsTestBase):
+             self.assertIn(trait, traits)
+ 
+ 
++@ddt.ddt
++class LibvirtHyperVEvmcsSchedulingTests(
++        integrated_helpers.LibvirtProviderUsageBaseTestCase):
++
++    @ddt.data((True, True), (True, False), (False, False), (None, False))
++    @ddt.unpack
++    def test_evmcs_requires_intel_vmx(self, enabled, has_vmx):
++        self.start_compute()
++        traits = self._get_provider_traits(self.host_uuid)
++        self.assertIn(ost.HW_CPU_X86_INTEL_VMX, traits)
++        if not has_vmx:
++            traits.remove(ost.HW_CPU_X86_INTEL_VMX)
++            self._set_provider_traits(self.host_uuid, traits)
++
++        metadata = {'os_type': 'windows'}
++        if enabled is not None:
++            metadata['hw_hyperv_evmcs'] = str(enabled).lower()
++        image = self._create_image(metadata)
++        expected_state = 'ERROR' if enabled and not has_vmx else 'ACTIVE'
++        server = self._create_server(
++            image_uuid=image['id'], networks='none',
++            expected_state=expected_state)
++        if expected_state == 'ERROR':
++            self.assertIn('No valid host', server['fault']['message'])
++        else:
++            self.assertEqual(self.compute.host,
++                             server['OS-EXT-SRV-ATTR:host'])
++
++
+ class LibvirtReportNoSevTraitsTests(LibvirtReportTraitsTestBase):
+     STUB_INIT_HOST = False
+ 
+diff --git a/nova/tests/functional/notification_sample_tests/test_instance.py b/nova/tests/functional/notification_sample_tests/test_instance.py
+index 1f0ef363da..08f43dcfcb 100644
+--- a/nova/tests/functional/notification_sample_tests/test_instance.py
++++ b/nova/tests/functional/notification_sample_tests/test_instance.py
+@@ -1244,7 +1244,7 @@ class TestInstanceNotificationSample(
+                     'nova_object.data': {},
+                     'nova_object.name': 'ImageMetaPropsPayload',
+                     'nova_object.namespace': 'nova',
+-                    'nova_object.version': '1.18',
++                    'nova_object.version': '1.20',
+                 },
+                 'image.size': 58145823,
+                 'image.tags': [],
+@@ -1340,7 +1340,7 @@ class TestInstanceNotificationSample(
+                     'nova_object.data': {},
+                     'nova_object.name': 'ImageMetaPropsPayload',
+                     'nova_object.namespace': 'nova',
+-                    'nova_object.version': '1.18',
++                    'nova_object.version': '1.20',
+                 },
+                 'image.size': 58145823,
+                 'image.tags': [],
+diff --git a/nova/tests/unit/notifications/objects/test_notification.py b/nova/tests/unit/notifications/objects/test_notification.py
+index 57e5cbe22e..dd55f16caa 100644
+--- a/nova/tests/unit/notifications/objects/test_notification.py
++++ b/nova/tests/unit/notifications/objects/test_notification.py
+@@ -385,7 +385,7 @@ notification_object_data = {
+     # ImageMetaProps, so when you see a fail here for that reason, you must
+     # *also* bump the version of ImageMetaPropsPayload. See its docstring for
+     # more information.
+-    'ImageMetaPropsPayload': '1.18-9d551c98a62b766cb94fb472aa3e73f9',
++    'ImageMetaPropsPayload': '1.20-430f3dc411aedee01d8f3e29210dd1eb',
+     'InstanceActionNotification': '1.0-a73147b93b520ff0061865849d3dfa56',
+     'InstanceActionPayload': '1.9-525dcf81b6e4592d935712a2675309dc',
+     'InstanceActionRebuildNotification':
+diff --git a/nova/tests/unit/objects/test_image_meta.py b/nova/tests/unit/objects/test_image_meta.py
+index b23a08fb90..4eb77110f5 100644
+--- a/nova/tests/unit/objects/test_image_meta.py
++++ b/nova/tests/unit/objects/test_image_meta.py
+@@ -675,3 +675,15 @@ class TestImageMetaProps(test.NoDBTestCase):
+         self.assertNotIn(
+             'hw_mem_encryption_model',
+             primitive['nova_object.data'])
++
++    def test_obj_make_compatible_hyperv_evmcs(self):
++        """Check 'hw_hyperv_evmcs' compatibility."""
++        obj = objects.ImageMetaProps(hw_hyperv_evmcs=True)
++
++        primitive = obj.obj_to_primitive('1.44')
++        self.assertIn('hw_hyperv_evmcs', primitive['nova_object.data'])
++        self.assertTrue(primitive['nova_object.data']['hw_hyperv_evmcs'])
++
++        for version in ('1.42', '1.43'):
++            primitive = obj.obj_to_primitive(version)
++            self.assertNotIn('hw_hyperv_evmcs', primitive['nova_object.data'])
+diff --git a/nova/tests/unit/objects/test_objects.py b/nova/tests/unit/objects/test_objects.py
+index 4a60fd4086..698561ee73 100644
+--- a/nova/tests/unit/objects/test_objects.py
++++ b/nova/tests/unit/objects/test_objects.py
+@@ -1105,7 +1105,7 @@ object_data = {
+     'HyperVLiveMigrateData': '1.5-b424b27305f259fb3c15d720856585c7',
+     'IDEDeviceBus': '1.0-29d4c9f27ac44197f01b6ac1b7e16502',
+     'ImageMeta': '1.8-642d1b2eb3e880a367f37d72dd76162d',
+-    'ImageMetaProps': '1.42-e2e85f8e6d66bfa2a32f3ee13506bb58',
++    'ImageMetaProps': '1.44-08fcb71a70681d2e0b63de9f7f4607a9',
+     'Instance': '2.8-2727dba5e4a078e6cc848c1f94f7eb24',
+     'InstanceAction': '1.2-9a5abc87fdd3af46f45731960651efb5',
+     'InstanceActionEvent': '1.4-5b1f361bd81989f8bb2c20bb7e8a4cb4',
+diff --git a/nova/tests/unit/scheduler/test_utils.py b/nova/tests/unit/scheduler/test_utils.py
+index 3c095b11c3..8a6f13c221 100644
+--- a/nova/tests/unit/scheduler/test_utils.py
++++ b/nova/tests/unit/scheduler/test_utils.py
+@@ -15,6 +15,7 @@ from unittest import mock
+ 
+ import ddt
+ import os_resource_classes as orc
++import os_traits
+ from oslo_serialization import jsonutils
+ from oslo_utils.fixture import uuidsentinel as uuids
+ 
+@@ -163,6 +164,32 @@ class TestUtils(TestUtilsBase):
+         self._test_resources_from_request_spec(expected_resources, flavor,
+                                                image)
+ 
++    @ddt.data(True, False, 'true', 'false')
++    def test_resources_from_request_spec_hyperv_evmcs(self, enabled):
++        image = objects.ImageMeta.from_dict({
++            'properties': {
++                'hw_hyperv_evmcs': enabled,
++            },
++            'id': 'c8b1790e-a07d-4971-b137-44f2432936cd',
++        })
++        flavor = objects.Flavor(
++            vcpus=1, memory_mb=1024, root_gb=10, ephemeral_gb=5, swap=0)
++        expected_resources = FakeResourceRequest()
++        expected_resources._rg_by_id[None] = objects.RequestGroup(
++            use_same_provider=False,
++            resources={
++                'VCPU': 1,
++                'MEMORY_MB': 1024,
++                'DISK_GB': 15,
++            },
++            required_traits=(
++                {os_traits.HW_CPU_X86_INTEL_VMX}
++                if enabled in (True, 'true') else set()
++            ),
++        )
++        self._test_resources_from_request_spec(expected_resources, flavor,
++                                               image)
++
+     def test_resources_from_request_spec_flavor_forbidden_trait(self):
+         flavor = objects.Flavor(vcpus=1,
+                                 memory_mb=1024,
+diff --git a/nova/tests/unit/virt/libvirt/test_driver.py b/nova/tests/unit/virt/libvirt/test_driver.py
+index f2bfd368f0..5f4e314319 100644
+--- a/nova/tests/unit/virt/libvirt/test_driver.py
++++ b/nova/tests/unit/virt/libvirt/test_driver.py
+@@ -29914,11 +29914,37 @@ class LibvirtDriverTestCase(test.NoDBTestCase, TraitsComparisonMixin):
+         self.assertFalse(hv.reenlightenment)
+         self.assertTrue(hv.tlbflush)
+         self.assertTrue(hv.ipi)
+-        # NOTE(artom) evmcs only works on Intel hosts, so we can't enable it
+-        # unconditionally. Until we become smarter about it, just don't enable
+-        # it at all. See bug 2009280.
+         self.assertFalse(hv.evmcs)
+ 
++    @ddt.data(True, False)
++    def test_set_features_windows_evmcs(self, enabled):
++        self.flags(virt_type='kvm', group='libvirt')
++        guest = vconfig.LibvirtConfigGuest()
++        self.drvr._set_features(
++            guest, 'windows',
++            objects.ImageMeta(
++                properties=objects.ImageMetaProps(hw_hyperv_evmcs=enabled)
++            ),
++            objects.Flavor(extra_specs={})
++        )
++        hv = next(
++            feature for feature in guest.features
++            if feature.root_name == 'hyperv'
++        )
++        self.assertEqual(enabled, hv.evmcs)
++
++    def test_set_features_linux_evmcs(self):
++        self.flags(virt_type='kvm', group='libvirt')
++        guest = vconfig.LibvirtConfigGuest()
++        self.drvr._set_features(
++            guest, 'linux',
++            objects.ImageMeta(
++                properties=objects.ImageMetaProps(hw_hyperv_evmcs=True)
++            ),
++            objects.Flavor(extra_specs={})
++        )
++        self.assertNotIn('hyperv', [f.root_name for f in guest.features])
++
+ 
+ class LibvirtVolumeUsageTestCase(test.NoDBTestCase):
+     """Test for LibvirtDriver.get_all_volume_usage."""
+diff --git a/nova/virt/libvirt/driver.py b/nova/virt/libvirt/driver.py
+index 1e276c6697..b4c6b07532 100644
+--- a/nova/virt/libvirt/driver.py
++++ b/nova/virt/libvirt/driver.py
+@@ -6705,6 +6705,7 @@ class LibvirtDriver(driver.ComputeDriver):
+             hv.frequencies = True
+             hv.tlbflush = True
+             hv.ipi = True
++            hv.evmcs = image_meta.properties.get('hw_hyperv_evmcs', False)
+ 
+             # NOTE(kosamara): Spoofing the vendor_id aims to allow the nvidia
+             # driver to work on windows VMs. At the moment, the nvidia driver
+diff --git a/releasenotes/notes/libvirt-enable-evmcs-on-intel-hosts-b59cf1590c20ce0a.yaml b/releasenotes/notes/libvirt-enable-evmcs-on-intel-hosts-b59cf1590c20ce0a.yaml
+new file mode 100644
+index 0000000000..7200a2fc42
+--- /dev/null
++++ b/releasenotes/notes/libvirt-enable-evmcs-on-intel-hosts-b59cf1590c20ce0a.yaml
+@@ -0,0 +1,7 @@
++---
++features:
++  - |
++    The libvirt driver can now enable the Hyper-V ``evmcs`` enlightenment for
++    Windows guests when the image has ``hw_hyperv_evmcs=true``. Nova requires
++    the ``HW_CPU_X86_INTEL_VMX`` trait for these instances, limiting builds
++    and migrations to compatible Intel VMX compute hosts.
+-- 
+2.43.0
+

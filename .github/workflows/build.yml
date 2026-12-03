@@ -19,6 +19,11 @@ jobs:
     steps:
       - uses: vexxhost/docker-atmosphere/.github/actions/checkout@c2a2333f668bfbf131bd2a7aa8c387be80f0ea85 # main
         with:
+          repository: openstack/nova
+          ref: 052b84d614867d69b617705f7778f9569a4055e9 # stable/2025.2
+
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@c2a2333f668bfbf131bd2a7aa8c387be80f0ea85 # main
+        with:
           repository: vexxhost/nova-scheduler-filters
           ref: ceb2d182c0600134f97bcfef15caf0b05fe0477a # main
 
@@ -26,5 +31,6 @@ jobs:
         with:
           image-name: nova
           build-contexts: |
+            nova=openstack/nova
             nova-scheduler-filters=vexxhost/nova-scheduler-filters
           push: ${{ github.event_name != 'pull_request' }}
