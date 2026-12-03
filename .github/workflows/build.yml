@@ -1,0 +1,32 @@
+name: build
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - stable/**
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      pull-requests: write
+    steps:
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@c2a2333f668bfbf131bd2a7aa8c387be80f0ea85 # main
+        with:
+          repository: openstack/nova
+          ref: f2c65e36fa4b34006459d335bc769ddcd45fe664 # unmaintained/yoga
+
+      - uses: vexxhost/docker-atmosphere/.github/actions/build-image@c2a2333f668bfbf131bd2a7aa8c387be80f0ea85 # main
+        with:
+          image-name: nova
+          build-contexts: |
+            nova=openstack/nova
+          # NOTE: openstack-venv-builder:yoga is only published for amd64.
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
