@@ -1,0 +1,1183 @@
+From 8f94218f1ddec1ef0b4943f2ebf171d2ed7338a1 Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Thu, 3 Dec 2026 01:29:01 +0000
+Subject: [PATCH] UPSTREAM: <carry>: libvirt: pre-create LVM LVs for block live
+ migration
+
+Libvirt supports non-shared storage live migration onto raw block
+devices, but refuses to pre-create missing block targets during
+qemuMigrationDstPrecreateDisk(). In Nova, _create_images_and_backing()
+currently treats every non-backing-file disk as a regular file under
+instance_dir, causing block live migration of LVM-backed instances to
+fail on the destination unless LVs are created manually beforehand.
+
+Add guarded destination LV pre-creation directly on LibvirtDriver for
+homogeneous, unencrypted LVM-to-LVM live block migration while keeping
+upstream loops untouched and preserving standard Nova layering:
+
+- Validate destination LVM preconditions early in
+  check_can_live_migrate_destination() (for non-BFV instances when
+  block_migration is not False: reject encrypted LVM ephemeral_key_uuid,
+  missing/unqueryable images_volume_group, or pre-existing
+  <instance.uuid>_* LVs) so conductor can reschedule cleanly without
+  invoking pre_live_migration(), wiping pre-existing LVs on rollback, or
+  regressing pure BFV instances when ephemeral_storage_encryption is
+  enabled.
+- Reject cross-backend LVM <-> non-LVM block live migrations early in
+  check_can_live_migrate_source() when non-config-drive local disks
+  exist so conductor reschedules cleanly in mixed-backend clouds.
+- Guard _cleanup_lvm() against InstanceNotFound when detaching
+  encrypted volumes on a destination host where no domain exists yet,
+  preventing rollback from crashing and wedging instances in MIGRATING.
+- Pre-create matching destination LVs via lvm.create_volume() in
+  _create_images_and_backing() while keeping config drives
+  (disk.config / disk.config.rescue) file-backed, and reject
+  encrypted/device-mapper paths, backing-file overlays, non-raw
+  formats, mismatched VGs, cross-backend moves in either direction,
+  non-UUID LV names, invalid sizes, or pre-existing/duplicate LVs.
+- Add an optional clear=True flag to lvm.remove_volumes() and pass
+  clear=False when removing freshly created empty LVs on partial
+  creation failure, avoiding synchronous volume_clear/shred RPC
+  timeouts and concurrent rollback races.
+- Strip blank lines in lvm.list_volumes(), skip /dev/ block paths when
+  recreating disk.info in pre_live_migration(), and use
+  lvm.get_volume_size() for block devices in _live_migration_data_gb()
+  since os.stat().st_size is 0 on Linux block devices.
+
+Change-Id: I9c4d2e8b7a3f5c10e6b4d8a2f1c9e7b3a5d0f2e1
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 7dcf85c9b35cc9355ebd57189a52b20f3dfead46)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ .../unit/virt/libvirt/storage/test_lvm.py     |  13 +
+ nova/tests/unit/virt/libvirt/test_driver.py   | 744 ++++++++++++++++++
+ nova/virt/libvirt/driver.py                   | 246 +++++-
+ nova/virt/libvirt/storage/lvm.py              |   7 +-
+ 4 files changed, 1002 insertions(+), 8 deletions(-)
+
+diff --git a/nova/tests/unit/virt/libvirt/storage/test_lvm.py b/nova/tests/unit/virt/libvirt/storage/test_lvm.py
+index 04d9ffdcbf..b64c1904f6 100644
+--- a/nova/tests/unit/virt/libvirt/storage/test_lvm.py
++++ b/nova/tests/unit/virt/libvirt/storage/test_lvm.py
+@@ -126,3 +126,16 @@ class LvmTestCase(test.NoDBTestCase):
+                           lvm.remove_volumes,
+                           ['vol1', 'vol2', 'vol3'])
+         self.assertEqual(3, mock_lvremove.call_count)
++
++    @mock.patch.object(lvm, 'clear_volume')
++    @mock.patch('nova.privsep.fs.lvremove')
++    def test_remove_volumes_skip_clear(self, mock_lvremove, mock_clear):
++        lvm.remove_volumes(['/dev/nova-vg/vol1'], clear=False)
++        mock_clear.assert_not_called()
++        mock_lvremove.assert_called_once_with('/dev/nova-vg/vol1')
++
++    @mock.patch('nova.privsep.fs.lvlist',
++                return_value=('  vol1 \n\n  vol2  \n', ''))
++    def test_list_volumes_strips_blank_lines(self, mock_lvlist):
++        self.assertEqual(['vol1', 'vol2'], lvm.list_volumes('nova-vg'))
++        mock_lvlist.assert_called_once_with('nova-vg')
+diff --git a/nova/tests/unit/virt/libvirt/test_driver.py b/nova/tests/unit/virt/libvirt/test_driver.py
+index 1bd94d5160..612ce260b2 100644
+--- a/nova/tests/unit/virt/libvirt/test_driver.py
++++ b/nova/tests/unit/virt/libvirt/test_driver.py
+@@ -26,6 +26,7 @@ import random
+ import re
+ import shutil
+ import signal
++import stat
+ import sys
+ import testtools
+ import threading
+@@ -30067,6 +30068,749 @@ class _BaseSnapshotTests(test.NoDBTestCase):
+                               expected_properties=extra_properties)
+ 
+ 
++class LibvirtLvmLiveMigrationTestCase(test.NoDBTestCase):
++    def setUp(self):
++        super(LibvirtLvmLiveMigrationTestCase, self).setUp()
++        self.useFixture(fakelibvirt.LibvirtFixture())
++        self.context = context.get_admin_context()
++        self.flavor = objects.Flavor(
++            name='m1.small',
++            memory_mb=2048,
++            vcpus=1,
++            root_gb=60,
++            ephemeral_gb=20,
++            swap=0,
++            extra_specs={},
++        )
++        self.instance = objects.Instance(
++            id=1,
++            uuid=uuids.instance,
++            host='src-compute',
++            image_ref=uuids.image_ref,
++            flavor=self.flavor,
++            ephemeral_key_uuid=None,
++            os_type='linux',
++            vm_mode='hvm',
++            numa_topology=None,
++            resources=None,
++            system_metadata={},
++            config_drive='',
++            launched_at=None,
++        )
++        self.driver = libvirt_driver.LibvirtDriver(fake.FakeVirtAPI(), False)
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_noop_for_non_lvm(self, mock_list_volumes):
++        self.flags(images_type='qcow2', group='libvirt')
++        self.driver._check_lvm_live_migrate_destination(self.instance)
++        mock_list_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_skips_when_block_migration_false(
++            self, mock_list_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.instance.ephemeral_key_uuid = uuids.ephemeral_key
++        self.driver._check_lvm_live_migrate_destination(
++            self.instance, block_migration=False)
++        mock_list_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_skips_pure_bfv_with_ephemeral_key_uuid(
++            self, mock_list_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.flavor.ephemeral_gb = 0
++        self.flavor.swap = 0
++        self.instance.image_ref = ''
++        self.instance.ephemeral_key_uuid = uuids.ephemeral_key
++        self.driver._check_lvm_live_migrate_destination(
++            self.instance, block_migration=None)
++        mock_list_volumes.assert_not_called()
++
++    @mock.patch.object(libvirt_driver.LibvirtDriver, '_get_instance_disk_info')
++    def test_check_source_rejects_cross_backend_lvm_migration(
++            self, mock_get_disk_info):
++        mock_get_disk_info.return_value = [
++            {'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++             'type': 'raw', 'virt_disk_size': 10 * units.Gi,
++             'backing_file': ''},
++        ]
++        for src_type, dst_type in (('lvm', 'qcow2'), ('qcow2', 'lvm')):
++            self.flags(images_type=src_type, group='libvirt')
++            dest_data = migrate_data_obj.LibvirtLiveMigrateData(
++                image_type=dst_type,
++                block_migration=True,
++                is_shared_instance_path=False,
++                is_shared_block_storage=False,
++            )
++            self.assertRaises(
++                exception.MigrationPreCheckError,
++                self.driver._check_lvm_live_migrate_source,
++                self.instance, dest_data, {})
++
++    @mock.patch.object(libvirt_driver.LibvirtDriver, '_get_instance_disk_info')
++    def test_check_source_allows_cross_backend_config_drive_only(
++            self, mock_get_disk_info):
++        self.flags(images_type='lvm', group='libvirt')
++        mock_get_disk_info.return_value = [
++            {'path': '/var/lib/nova/instances/%s/disk.config' % (
++                self.instance.uuid),
++             'type': 'raw', 'virt_disk_size': 64 * units.Mi,
++             'backing_file': ''},
++        ]
++        dest_data = migrate_data_obj.LibvirtLiveMigrateData(
++            image_type='qcow2',
++            block_migration=True,
++            is_shared_instance_path=False,
++            is_shared_block_storage=False,
++        )
++        self.driver._check_lvm_live_migrate_source(
++            self.instance, dest_data, {})
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=['other-uuid_disk'])
++    def test_check_destination_lvm_passes_when_clean(self, mock_list_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.driver._check_lvm_live_migrate_destination(self.instance)
++        mock_list_volumes.assert_called_once_with('nova-vg')
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_rejects_encrypted_lvm(
++            self, mock_list_volumes, mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.instance.ephemeral_key_uuid = uuids.ephemeral_key
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver.check_can_live_migrate_destination,
++            self.context, self.instance,
++            {'cpu_info': '{}'}, {'free_disk_gb': 100,
++                                 'disk_available_least': 100},
++            block_migration=None)
++        mock_list_volumes.assert_not_called()
++        mock_remove_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_rejects_missing_vg(self, mock_list_volumes):
++        self.flags(images_type='lvm', images_volume_group=None,
++                   group='libvirt')
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver.check_can_live_migrate_destination,
++            self.context, self.instance,
++            {'cpu_info': '{}'}, {'free_disk_gb': 100,
++                                 'disk_available_least': 100},
++            block_migration=None)
++        mock_list_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                side_effect=processutils.ProcessExecutionError(
++                    stderr='Volume group "nova-vg" not found'))
++    def test_check_destination_rejects_unqueryable_vg(self, mock_list_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver.check_can_live_migrate_destination,
++            self.context, self.instance,
++            {'cpu_info': '{}'}, {'free_disk_gb': 100,
++                                 'disk_available_least': 100},
++            block_migration=None)
++        mock_list_volumes.assert_called_once_with('nova-vg')
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_check_destination_rejects_existing_lv_without_deleting(
++            self, mock_list_volumes, mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        mock_list_volumes.return_value = ['%s_disk' % self.instance.uuid]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver.check_can_live_migrate_destination,
++            self.context, self.instance,
++            {'cpu_info': '{}'}, {'free_disk_gb': 100,
++                                 'disk_available_least': 100},
++            block_migration=True)
++        mock_list_volumes.assert_called_once_with('nova-vg')
++        mock_remove_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    @mock.patch('os.path.exists', return_value=True)
++    @mock.patch.object(libvirt_driver.LibvirtDriver, 'delete_instance_files',
++                       return_value=True)
++    def test_rollback_encrypted_lvm_missing_domain_does_not_crash(
++            self, mock_delete_files, mock_exists, mock_list_volumes,
++            mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.instance.ephemeral_key_uuid = uuids.ephemeral_key
++        migrate_data = migrate_data_obj.LibvirtLiveMigrateData(
++            is_shared_block_storage=False,
++            is_shared_instance_path=False,
++            block_migration=True,
++            instance_relative_path='inst-dir',
++        )
++        with mock.patch.object(self.driver._host, 'get_guest',
++                               side_effect=exception.InstanceNotFound(
++                                   instance_id=self.instance.uuid)), \
++                mock.patch('shutil.rmtree'), \
++                mock.patch.object(self.driver, 'unplug_vifs'), \
++                mock.patch.object(self.driver, '_undefine_domain'), \
++                mock.patch.object(self.instance, 'save'):
++            self.driver.rollback_live_migration_at_destination(
++                self.context, self.instance, network_info=[],
++                block_device_info=None, destroy_disks=True,
++                migrate_data=migrate_data)
++        mock_remove_volumes.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    @mock.patch('os.path.exists', return_value=True)
++    @mock.patch.object(libvirt_driver.LibvirtDriver, 'delete_instance_files',
++                       return_value=True)
++    def test_rollback_after_lv_precreate_removes_destination_lvs(
++            self, mock_delete_files, mock_exists, mock_list_volumes,
++            mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        lv_name = '%s_disk' % self.instance.uuid
++        mock_list_volumes.return_value = [lv_name, 'other-uuid_disk']
++        migrate_data = migrate_data_obj.LibvirtLiveMigrateData(
++            is_shared_block_storage=False,
++            is_shared_instance_path=False,
++            block_migration=True,
++            instance_relative_path='inst-dir',
++        )
++        with mock.patch('shutil.rmtree'), \
++                mock.patch.object(self.driver, 'unplug_vifs'), \
++                mock.patch.object(self.driver, '_undefine_domain'), \
++                mock.patch.object(self.instance, 'save'):
++            self.driver.rollback_live_migration_at_destination(
++                self.context, self.instance, network_info=[],
++                block_device_info=None, destroy_disks=True,
++                migrate_data=migrate_data)
++        mock_remove_volumes.assert_called_once_with(
++            ['/dev/nova-vg/%s' % lv_name])
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes')
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_pre_live_migration_vif_failure_then_rollback_cleans_lv(
++            self, mock_list_volumes, mock_create_volume, mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        lv_name = '%s_disk' % self.instance.uuid
++        lv_path = '/dev/nova-vg/%s' % lv_name
++        disk_info = [{'disk_size': 10 * units.Gi, 'type': 'raw',
++                      'virt_disk_size': 10 * units.Gi,
++                      'path': lv_path, 'backing_file': '',
++                      'over_committed_disk_size': 0}]
++        migrate_data = migrate_data_obj.LibvirtLiveMigrateData(
++            is_shared_block_storage=False,
++            is_shared_instance_path=False,
++            block_migration=True,
++            instance_relative_path='inst-dir',
++        )
++
++        # pre_live_migration creates the LV, then fails plugging VIFs.
++        mock_list_volumes.return_value = []
++        with mock.patch('os.path.exists', return_value=False), \
++                mock.patch('os.mkdir'), \
++                mock.patch.object(
++                    self.driver, '_fetch_instance_kernel_ramdisk'), \
++                mock.patch.object(
++                    self.driver, '_pre_live_migration_plug_vifs',
++                    side_effect=exception.VirtualInterfacePlugException()):
++            self.assertRaises(
++                exception.VirtualInterfacePlugException,
++                self.driver.pre_live_migration,
++                self.context, self.instance, block_device_info=None,
++                network_info=[], disk_info=jsonutils.dumps(disk_info),
++                migrate_data=migrate_data)
++
++        mock_create_volume.assert_called_once_with(
++            'nova-vg', lv_name, 10 * units.Gi, sparse=False)
++
++        # Destination rollback cleans up the pre-created LV and instance dir.
++        mock_list_volumes.return_value = [lv_name]
++        with mock.patch('os.path.exists', return_value=True), \
++                mock.patch('shutil.rmtree') as mock_rmtree, \
++                mock.patch.object(self.driver, 'unplug_vifs'), \
++                mock.patch.object(self.driver, '_undefine_domain'), \
++                mock.patch.object(self.driver, 'delete_instance_files',
++                                  return_value=True), \
++                mock.patch.object(self.instance, 'save'):
++            self.driver.rollback_live_migration_at_destination(
++                self.context, self.instance, network_info=[],
++                block_device_info=None, destroy_disks=True,
++                migrate_data=migrate_data)
++
++        mock_remove_volumes.assert_called_once_with([lv_path])
++        mock_rmtree.assert_called_once()
++
++    @mock.patch.object(libvirt_driver.LibvirtDriver,
++                       '_fetch_instance_kernel_ramdisk')
++    @mock.patch('nova.virt.libvirt.utils.create_image')
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    @mock.patch('os.path.exists', return_value=False)
++    def test_create_images_and_backing_lvm_with_config_drive(
++            self, mock_exists, mock_list_volumes, mock_create_volume,
++            mock_create_image, mock_fetch):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   sparse_logical_volumes=False, group='libvirt')
++        disk_info = [
++            {'type': 'raw',
++             'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++             'virt_disk_size': 60 * units.Gi,
++             'backing_file': ''},
++            {'type': 'raw',
++             'path': '/dev/nova-vg/%s_disk.eph0' % self.instance.uuid,
++             'virt_disk_size': 20 * units.Gi,
++             'backing_file': ''},
++            {'type': 'raw',
++             'path': '/fake/instance/dir/disk.config',
++             'virt_disk_size': 64 * units.Mi,
++             'backing_file': ''},
++        ]
++
++        self.driver._create_images_and_backing(
++            self.context, self.instance, '/fake/instance/dir', disk_info)
++
++        mock_list_volumes.assert_called_once_with('nova-vg')
++        mock_create_volume.assert_has_calls([
++            mock.call('nova-vg', '%s_disk' % self.instance.uuid,
++                      60 * units.Gi, sparse=False),
++            mock.call('nova-vg', '%s_disk.eph0' % self.instance.uuid,
++                      20 * units.Gi, sparse=False),
++        ])
++        mock_create_image.assert_called_once()
++        self.assertEqual(
++            {'/fake/instance/dir/disk.config', 'raw', 64 * units.Mi},
++            set(mock_create_image.call_args[0]))
++        mock_fetch.assert_called_once()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    @mock.patch('os.path.exists', return_value=False)
++    def test_prepare_lvm_disks_sparse_and_ephemeral_swap(
++            self, mock_exists, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   sparse_logical_volumes=True, group='libvirt')
++        disk_info = [
++            {'type': 'raw',
++             'path': '/dev/nova-vg/%s_disk.local' % self.instance.uuid,
++             'virt_disk_size': 10 * units.Gi,
++             'backing_file': ''},
++            {'type': 'raw',
++             'path': '/dev/nova-vg/%s_disk.swap' % self.instance.uuid,
++             'virt_disk_size': 2 * units.Gi,
++             'backing_file': ''},
++            {'type': 'raw',
++             'path': '/fake/instance/dir/disk.config.rescue',
++             'virt_disk_size': 64 * units.Mi,
++             'backing_file': ''},
++        ]
++
++        remaining = self.driver._prepare_lvm_disks_for_live_migration(
++            self.instance, disk_info)
++
++        mock_list_volumes.assert_called_once_with('nova-vg')
++        mock_create_volume.assert_has_calls([
++            mock.call('nova-vg', '%s_disk.local' % self.instance.uuid,
++                      10 * units.Gi, sparse=True),
++            mock.call('nova-vg', '%s_disk.swap' % self.instance.uuid,
++                      2 * units.Gi, sparse=True),
++        ])
++        self.assertEqual([disk_info[2]], remaining)
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    def test_prepare_lvm_disks_bfv_with_config_drive_only(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        disk_info = [{'type': 'raw',
++                      'path': '/fake/instance/dir/disk.config',
++                      'virt_disk_size': 64 * units.Mi,
++                      'backing_file': ''}]
++        remaining = self.driver._prepare_lvm_disks_for_live_migration(
++            self.instance, disk_info)
++        self.assertEqual(disk_info, remaining)
++        mock_list_volumes.assert_not_called()
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    def test_prepare_lvm_disks_rejects_block_config_drive(
++            self, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/disk.config',
++                      'virt_disk_size': 64 * units.Mi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    def test_prepare_lvm_disks_rejects_encrypted_and_mapper(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        self.instance.ephemeral_key_uuid = uuids.ephemeral_key
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                      'virt_disk_size': 10 * units.Gi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++
++        self.instance.ephemeral_key_uuid = None
++        mapper_info = [{'type': 'raw',
++                        'path': '/dev/mapper/crypt-%s_disk' % (
++                            self.instance.uuid),
++                        'virt_disk_size': 10 * units.Gi,
++                        'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, mapper_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    def test_prepare_lvm_disks_rejects_missing_vg(self, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group=None,
++                   group='libvirt')
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                      'virt_disk_size': 10 * units.Gi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                side_effect=processutils.ProcessExecutionError(
++                    stderr='Volume group "nova-vg" not found'))
++    def test_prepare_lvm_disks_rejects_unqueryable_vg(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                      'virt_disk_size': 10 * units.Gi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    def test_prepare_lvm_disks_rejects_mismatched_vg_or_file(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        for bad_path in ('/dev/other-vg/%s_disk' % self.instance.uuid,
++                         '/var/lib/nova/instances/%s/disk' % (
++                             self.instance.uuid)):
++            disk_info = [{'type': 'raw',
++                          'path': bad_path,
++                          'virt_disk_size': 10 * units.Gi,
++                          'backing_file': ''}]
++            self.assertRaises(
++                exception.MigrationPreCheckError,
++                self.driver._prepare_lvm_disks_for_live_migration,
++                self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    def test_prepare_lvm_disks_rejects_bad_lv_name(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        for bad_lv in ('other-uuid_disk', '%s_' % self.instance.uuid):
++            disk_info = [{'type': 'raw',
++                          'path': '/dev/nova-vg/%s' % bad_lv,
++                          'virt_disk_size': 10 * units.Gi,
++                          'backing_file': ''}]
++            self.assertRaises(
++                exception.MigrationPreCheckError,
++                self.driver._prepare_lvm_disks_for_live_migration,
++                self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    def test_prepare_lvm_disks_rejects_backing_or_non_raw(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        backing_info = [{'type': 'qcow2',
++                         'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                         'virt_disk_size': 10 * units.Gi,
++                         'backing_file': '/var/lib/nova/instances/_base/foo'}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, backing_info)
++
++        qcow2_info = [{'type': 'qcow2',
++                       'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                       'virt_disk_size': 10 * units.Gi,
++                       'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, qcow2_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    def test_prepare_lvm_disks_rejects_invalid_size(
++            self, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        for bad_size in (0, -1, None, 'not-a-number'):
++            disk_info = [{'type': 'raw',
++                          'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                          'virt_disk_size': bad_size,
++                          'backing_file': ''}]
++            self.assertRaises(
++                exception.MigrationPreCheckError,
++                self.driver._prepare_lvm_disks_for_live_migration,
++                self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes')
++    @mock.patch('os.path.exists', return_value=False)
++    def test_prepare_lvm_disks_rejects_existing_or_duplicate_lv(
++            self, mock_exists, mock_list_volumes, mock_create_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        lv_name = '%s_disk' % self.instance.uuid
++        mock_list_volumes.return_value = [lv_name]
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/%s' % lv_name,
++                      'virt_disk_size': 10 * units.Gi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.DestinationDiskExists,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++
++        # Duplicate LV in the same disk_info must fail before any LV is created
++        mock_list_volumes.return_value = []
++        dup_disk_info = [disk_info[0], disk_info[0]]
++        self.assertRaises(
++            exception.DestinationDiskExists,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, dup_disk_info)
++
++        # Path already present on disk must also fail before creation
++        mock_exists.return_value = True
++        self.assertRaises(
++            exception.DestinationDiskExists,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++        mock_create_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.clear_volume')
++    @mock.patch('nova.privsep.fs.lvremove')
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    @mock.patch('os.path.exists', return_value=False)
++    def test_prepare_lvm_disks_partial_failure_cleans_without_clear(
++            self, mock_exists, mock_list_volumes, mock_create_volume,
++            mock_lvremove, mock_clear_volume):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   volume_clear='zero', group='libvirt')
++        first_path = '/dev/nova-vg/%s_disk' % self.instance.uuid
++        second_path = '/dev/nova-vg/%s_disk.eph0' % self.instance.uuid
++        disk_info = [
++            {'type': 'raw', 'path': first_path,
++             'virt_disk_size': 10 * units.Gi, 'backing_file': ''},
++            {'type': 'raw', 'path': second_path,
++             'virt_disk_size': 50 * units.Gi, 'backing_file': ''},
++        ]
++
++        # Test RuntimeError (insufficient VG space) and ProcessExecutionError
++        for err_cls, err_obj in (
++            (RuntimeError, RuntimeError('Insufficient Space on Volume Group')),
++            (processutils.ProcessExecutionError,
++             processutils.ProcessExecutionError(stderr='lvcreate failed')),
++        ):
++            mock_create_volume.reset_mock()
++            mock_lvremove.reset_mock()
++            mock_clear_volume.reset_mock()
++            mock_create_volume.side_effect = [None, err_obj]
++
++            self.assertRaises(
++                err_cls,
++                self.driver._prepare_lvm_disks_for_live_migration,
++                self.instance, disk_info)
++            mock_lvremove.assert_called_once_with(first_path)
++            mock_clear_volume.assert_not_called()
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.remove_volumes',
++                side_effect=exception.VolumesNotRemoved(reason='lvremove err'))
++    @mock.patch('nova.virt.libvirt.storage.lvm.create_volume')
++    @mock.patch('nova.virt.libvirt.storage.lvm.list_volumes',
++                return_value=[])
++    @mock.patch('os.path.exists', return_value=False)
++    def test_prepare_lvm_disks_cleanup_error_preserves_original_exception(
++            self, mock_exists, mock_list_volumes, mock_create_volume,
++            mock_remove_volumes):
++        self.flags(images_type='lvm', images_volume_group='nova-vg',
++                   group='libvirt')
++        first_path = '/dev/nova-vg/%s_disk' % self.instance.uuid
++        second_path = '/dev/nova-vg/%s_disk.eph0' % self.instance.uuid
++        mock_create_volume.side_effect = [
++            None,
++            RuntimeError('Insufficient Space on Volume Group'),
++        ]
++        disk_info = [
++            {'type': 'raw', 'path': first_path,
++             'virt_disk_size': 10 * units.Gi, 'backing_file': ''},
++            {'type': 'raw', 'path': second_path,
++             'virt_disk_size': 50 * units.Gi, 'backing_file': ''},
++        ]
++
++        self.assertRaises(
++            RuntimeError,
++            self.driver._prepare_lvm_disks_for_live_migration,
++            self.instance, disk_info)
++        mock_remove_volumes.assert_called_once_with([first_path], clear=False)
++
++    @mock.patch('nova.virt.libvirt.utils.create_image')
++    def test_prepare_lvm_disks_rejects_block_device_on_non_lvm(
++            self, mock_create_image):
++        self.flags(images_type='qcow2', group='libvirt')
++        disk_info = [{'type': 'raw',
++                      'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++                      'virt_disk_size': 10 * units.Gi,
++                      'backing_file': ''}]
++        self.assertRaises(
++            exception.MigrationPreCheckError,
++            self.driver._create_images_and_backing,
++            self.context, self.instance, '/fake/instance/dir', disk_info)
++        mock_create_image.assert_not_called()
++
++    def test_pre_live_migration_recreate_disk_info_skips_lvm_paths(self):
++        migrate_data = migrate_data_obj.LibvirtLiveMigrateData(
++            is_shared_block_storage=False,
++            is_shared_instance_path=False,
++            block_migration=True,
++            instance_relative_path='/some/path/',
++        )
++        disk_info = [
++            {'disk_size': 5368709120, 'type': 'raw',
++             'virt_disk_size': 5368709120,
++             'path': '/dev/nova-vg/%s_disk' % self.instance.uuid,
++             'backing_file': '', 'over_committed_disk_size': 0},
++            {'disk_size': 67108864, 'type': 'raw',
++             'virt_disk_size': 67108864,
++             'path': '/some/path/disk.config',
++             'backing_file': '', 'over_committed_disk_size': 0},
++        ]
++        disk_info_path = os.path.join('/some/path', 'disk.info')
++
++        with mock.patch('builtins.open', new_callable=mock.mock_open) as mopen:
++            with mock.patch.object(os, 'mkdir'), mock.patch.object(
++                self.driver, '_create_images_and_backing'
++            ):
++                self.driver.pre_live_migration(
++                    self.context, self.instance,
++                    block_device_info=None,
++                    network_info=[],
++                    disk_info=jsonutils.dumps(disk_info),
++                    migrate_data=migrate_data)
++
++            self.assertIn(mock.call(disk_info_path, 'w'), mopen.mock_calls)
++            mopen.return_value.write.assert_called_with(
++                jsonutils.dumps({'/some/path/disk.config': 'raw'}))
++
++        with mock.patch('builtins.open', new_callable=mock.mock_open) as mopen:
++            with mock.patch.object(os, 'mkdir'), mock.patch.object(
++                self.driver, '_create_images_and_backing'
++            ):
++                self.driver.pre_live_migration(
++                    self.context, self.instance,
++                    block_device_info=None,
++                    network_info=[],
++                    disk_info=jsonutils.dumps([disk_info[0]]),
++                    migrate_data=migrate_data)
++
++            self.assertNotIn(mock.call(disk_info_path, 'w'), mopen.mock_calls)
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.get_volume_size')
++    @mock.patch.object(os, 'stat')
++    def test_live_migration_data_gb_lvm_block_device(
++            self, mock_stat, mock_get_volume_size):
++        mock_stat.return_value = mock.Mock(
++            st_mode=stat.S_IFBLK | 0o660, st_size=0)
++        mock_get_volume_size.return_value = 60 * units.Gi
++
++        lv_path = '/dev/nova-vg/%s_disk' % self.instance.uuid
++        data_gb = self.driver._live_migration_data_gb(
++            self.instance, [lv_path])
++
++        mock_get_volume_size.assert_called_once_with(lv_path)
++        self.assertEqual(62, data_gb)
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.get_volume_size')
++    @mock.patch.object(os, 'stat')
++    def test_live_migration_data_gb_lvm_errors_handled(
++            self, mock_stat, mock_get_volume_size):
++        mock_stat.return_value = mock.Mock(
++            st_mode=stat.S_IFBLK | 0o660, st_size=0)
++        lv_path = '/dev/nova-vg/%s_disk' % self.instance.uuid
++
++        for err in (OSError('stat failed'),
++                    exception.VolumeBDMPathNotFound(path=lv_path),
++                    processutils.ProcessExecutionError(stderr='boom')):
++            mock_get_volume_size.side_effect = err
++            data_gb = self.driver._live_migration_data_gb(
++                self.instance, [lv_path])
++            self.assertEqual(2, data_gb)
++
++    @mock.patch('nova.virt.libvirt.storage.lvm.get_volume_size')
++    @mock.patch.object(os, 'stat')
++    def test_live_migration_data_gb_non_int_st_mode_falls_back(
++            self, mock_stat, mock_get_volume_size):
++        mock_stat.return_value = mock.Mock(st_size=10 * units.Gi)
++        data_gb = self.driver._live_migration_data_gb(
++            self.instance, ['/var/lib/nova/instances/1/disk'])
++        mock_get_volume_size.assert_not_called()
++        self.assertEqual(12, data_gb)
++
++
+ class LibvirtSnapshotTests(_BaseSnapshotTests):
+ 
+     @mock.patch('nova.virt.libvirt.utils.get_disk_type_from_path',
+diff --git a/nova/virt/libvirt/driver.py b/nova/virt/libvirt/driver.py
+index 043a50e846..90e4496ac4 100644
+--- a/nova/virt/libvirt/driver.py
++++ b/nova/virt/libvirt/driver.py
+@@ -39,6 +39,7 @@ import os
+ import pwd
+ import random
+ import shutil
++import stat
+ import sys
+ import tempfile
+ import threading
+@@ -1927,7 +1928,11 @@ class LibvirtDriver(driver.ComputeDriver):
+         """Delete all LVM disks for given instance object."""
+         if instance.get('ephemeral_key_uuid') is not None:
+             # detach encrypted volumes
+-            disks = self._get_instance_disk_info(instance, block_device_info)
++            try:
++                disks = self._get_instance_disk_info(instance,
++                                                     block_device_info)
++            except exception.InstanceNotFound:
++                disks = []
+             for disk in disks:
+                 if dmcrypt.is_encrypted(disk['path']):
+                     dmcrypt.delete_volume(disk['path'])
+@@ -10129,6 +10134,8 @@ class LibvirtDriver(driver.ComputeDriver):
+         :param disk_over_commit: if true, allow disk over commit
+         :returns: a LibvirtLiveMigrateData object
+         """
++        self._check_lvm_live_migrate_destination(instance, block_migration)
++
+         if disk_over_commit:
+             disk_available_gb = dst_compute_info['free_disk_gb']
+         else:
+@@ -10397,6 +10404,8 @@ class LibvirtDriver(driver.ComputeDriver):
+                 reason = _("Block migration can not be used "
+                            "with shared storage.")
+                 raise exception.InvalidLocalStorage(reason=reason, path=source)
++            self._check_lvm_live_migrate_source(
++                instance, dest_check_data, block_device_info)
+             if 'disk_over_commit' in dest_check_data:
+                 self._assert_dest_node_has_enough_disk(context, instance,
+                                         dest_check_data.disk_available_mb,
+@@ -10989,12 +10998,18 @@ class LibvirtDriver(driver.ComputeDriver):
+         disk_gb = 0
+         for path in disk_paths:
+             try:
+-                size = os.stat(path).st_size
++                st = os.stat(path)
++                st_mode = getattr(st, 'st_mode', 0)
++                if isinstance(st_mode, int) and stat.S_ISBLK(st_mode):
++                    size = lvm.get_volume_size(path)
++                else:
++                    size = st.st_size
+                 size_gb = (size / units.Gi)
+                 if size_gb < 2:
+                     size_gb = 2
+                 disk_gb += size_gb
+-            except OSError as e:
++            except (OSError, processutils.ProcessExecutionError,
++                    exception.VolumeBDMPathNotFound) as e:
+                 LOG.warning("Unable to stat %(disk)s: %(ex)s",
+                             {'disk': path, 'ex': e})
+                 # Ignore error since we don't want to break
+@@ -11447,9 +11462,13 @@ class LibvirtDriver(driver.ComputeDriver):
+             # Recreate the disk.info file and in doing so stop the
+             # imagebackend from recreating it incorrectly by inspecting the
+             # contents of each file when using the Raw backend.
+-            if disk_info:
++            file_disk_info = [
++                info for info in (disk_info or [])
++                if not info['path'].startswith('/dev/')
++            ]
++            if file_disk_info:
+                 image_disk_info = {}
+-                for info in disk_info:
++                for info in file_disk_info:
+                     image_file = os.path.basename(info['path'])
+                     image_path = os.path.join(instance_dir, image_file)
+                     image_disk_info[image_path] = info['type']
+@@ -11603,6 +11622,220 @@ class LibvirtDriver(driver.ComputeDriver):
+                 # good, concerning operators etc so for now just pass.
+                 pass
+ 
++    @staticmethod
++    def _list_lvm_volumes_for_live_migration(vg):
++        try:
++            return lvm.list_volumes(vg)
++        except processutils.ProcessExecutionError as exc:
++            reason = _(
++                "Unable to query destination LVM volume group %(vg)s: %(err)s"
++            ) % {'vg': vg, 'err': exc}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++    @staticmethod
++    def _validate_lvm_live_migration_config(instance):
++        if instance.get('ephemeral_key_uuid') is not None:
++            reason = _(
++                "Live block migration is not supported for encrypted LVM "
++                "backed instances")
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        vg = CONF.libvirt.images_volume_group
++        if not vg:
++            reason = _(
++                "Destination host has images_type=lvm without "
++                "images_volume_group configured")
++            raise exception.MigrationPreCheckError(reason=reason)
++        return vg
++
++    def _check_lvm_live_migrate_destination(self, instance,
++                                            block_migration=None):
++        """Validate destination LVM preconditions before pre_live_migration.
++
++        Running these checks during check_can_live_migrate_destination() lets
++        conductor reschedule cleanly without triggering destination rollback,
++        which could otherwise wipe pre-existing LVs or fail on missing
++        encrypted domains. Pure boot-from-volume instances without local disks
++        are skipped because Nova assigns ephemeral_key_uuid even to BFV
++        instances when ephemeral_storage_encryption is enabled.
++        """
++        if CONF.libvirt.images_type != 'lvm' or block_migration is False:
++            return
++
++        flavor = (instance.flavor
++                  if instance.obj_attr_is_set('flavor') else None)
++        has_local_disks = (
++            bool(instance.get('image_ref')) or
++            bool(flavor and (flavor.ephemeral_gb or flavor.swap)))
++        if not has_local_disks:
++            return
++
++        vg = self._validate_lvm_live_migration_config(instance)
++
++        expected_prefix = '%s_' % instance.uuid
++        for lv_name in self._list_lvm_volumes_for_live_migration(vg):
++            if lv_name.startswith(expected_prefix):
++                reason = _(
++                    "Destination LVM volume %(lv)s already exists in volume "
++                    "group %(vg)s") % {'lv': lv_name, 'vg': vg}
++                raise exception.MigrationPreCheckError(reason=reason)
++
++    def _check_lvm_live_migrate_source(self, instance, dest_check_data,
++                                       block_device_info):
++        """Reject cross-backend LVM block live migration during pre-check."""
++        if not dest_check_data.obj_attr_is_set('image_type'):
++            return
++        src_type = CONF.libvirt.images_type
++        dst_type = dest_check_data.image_type
++        if 'lvm' not in (src_type, dst_type) or src_type == dst_type:
++            return
++
++        config_drive_names = ('disk.config', 'disk.config.rescue')
++        disk_info = self._get_instance_disk_info(instance, block_device_info)
++        non_config_disks = [
++            info for info in disk_info
++            if os.path.basename(info['path']) not in config_drive_names
++        ]
++        if non_config_disks:
++            reason = _(
++                "Live block migration between %(src)s and %(dst)s image "
++                "backends is not supported") % {'src': src_type,
++                                                'dst': dst_type}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++    @staticmethod
++    def _validate_lvm_disk_for_live_migration(instance, info, vg,
++                                              expected_vg_dir, existing_lvs):
++        path = info['path']
++
++        if path.startswith('/dev/mapper/'):
++            reason = _(
++                "Live block migration is not supported for encrypted or "
++                "device-mapper backed LVM instances")
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        if info.get('backing_file'):
++            reason = _(
++                "Live block migration from backing-file disk %(path)s to "
++                "LVM backend is not supported") % {'path': path}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        disk_format = info.get('type')
++        if disk_format not in (None, 'raw'):
++            reason = _(
++                "Live block migration of %(fmt)s disk %(path)s to LVM "
++                "backend is not supported") % {'fmt': disk_format,
++                                               'path': path}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        norm_path = os.path.normpath(path)
++        src_dir, lv_name = os.path.split(norm_path)
++        if src_dir != expected_vg_dir:
++            reason = _(
++                "Source disk %(path)s does not match destination LVM "
++                "volume group %(vg)s") % {'path': path, 'vg': vg}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        expected_prefix = '%s_' % instance.uuid
++        if (not lv_name.startswith(expected_prefix) or
++                len(lv_name) == len(expected_prefix)):
++            reason = _(
++                "Source LVM volume %(lv)s does not match instance %(uuid)s "
++                "naming convention") % {'lv': lv_name, 'uuid': instance.uuid}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        try:
++            virt_size = int(info.get('virt_disk_size') or 0)
++        except (TypeError, ValueError):
++            virt_size = 0
++        if virt_size <= 0:
++            reason = _(
++                "Invalid virtual disk size %(size)s for LVM volume "
++                "%(path)s") % {'size': info.get('virt_disk_size'),
++                               'path': path}
++            raise exception.MigrationPreCheckError(reason=reason)
++
++        if lv_name in existing_lvs or os.path.exists(norm_path):
++            raise exception.DestinationDiskExists(path=norm_path)
++
++        return (lv_name, norm_path, virt_size)
++
++    def _prepare_lvm_disks_for_live_migration(self, instance, disk_info):
++        """Pre-create destination LVM LVs and return remaining file disks."""
++        if not disk_info:
++            return []
++
++        if CONF.libvirt.images_type != 'lvm':
++            for info in disk_info:
++                path = info['path']
++                if path.startswith('/dev/'):
++                    reason = _(
++                        "Live block migration of block-device disk %(path)s "
++                        "is not supported on destination with "
++                        "images_type=%(images_type)s") % {
++                        'path': path,
++                        'images_type': CONF.libvirt.images_type,
++                    }
++                    raise exception.MigrationPreCheckError(reason=reason)
++            return disk_info
++
++        config_drive_names = ('disk.config', 'disk.config.rescue')
++        file_disks = []
++        lvm_disks = []
++        for info in disk_info:
++            path = info['path']
++            if os.path.basename(path) in config_drive_names:
++                if path.startswith('/dev/'):
++                    reason = _(
++                        "Live block migration of block-device config drive "
++                        "%(path)s is not supported") % {'path': path}
++                    raise exception.MigrationPreCheckError(reason=reason)
++                file_disks.append(info)
++            else:
++                lvm_disks.append(info)
++
++        if not lvm_disks:
++            return file_disks
++
++        vg = self._validate_lvm_live_migration_config(instance)
++
++        expected_vg_dir = os.path.normpath(os.path.join('/dev', vg))
++        existing_lvs = set(self._list_lvm_volumes_for_live_migration(vg))
++        to_create = []
++        for info in lvm_disks:
++            lv_name, norm_path, virt_size = (
++                self._validate_lvm_disk_for_live_migration(
++                    instance, info, vg, expected_vg_dir, existing_lvs))
++            existing_lvs.add(lv_name)
++            to_create.append((lv_name, norm_path, virt_size))
++
++        created_lvs = []
++        try:
++            for lv_name, norm_path, virt_size in to_create:
++                LOG.debug("Pre-creating LVM logical volume %(vg)s/%(lv)s "
++                          "(%(size)d bytes) for live block migration",
++                          {'vg': vg, 'lv': lv_name, 'size': virt_size},
++                          instance=instance)
++                lvm.create_volume(
++                    vg, lv_name, virt_size,
++                    sparse=CONF.libvirt.sparse_logical_volumes)
++                created_lvs.append(norm_path)
++        except Exception:
++            with excutils.save_and_reraise_exception():
++                if created_lvs:
++                    try:
++                        # Freshly created LVs contain no guest data; skip
++                        # clear_volume()/shred to avoid RPC timeouts and races
++                        # with destination rollback.
++                        lvm.remove_volumes(created_lvs, clear=False)
++                    except Exception:
++                        LOG.exception(
++                            "Failed to remove pre-created LVM volumes %s "
++                            "after live migration preparation error",
++                            created_lvs, instance=instance)
++
++        return file_disks
++
+     def _create_images_and_backing(self, context, instance, instance_dir,
+                                    disk_info, fallback_from_host=None):
+         """:param context: security context
+@@ -11629,6 +11862,9 @@ class LibvirtDriver(driver.ComputeDriver):
+         if not disk_info:
+             disk_info = []
+ 
++        disk_info = self._prepare_lvm_disks_for_live_migration(
++            instance, disk_info)
++
+         for info in disk_info:
+             base = os.path.basename(info['path'])
+             # Get image type and create empty disk image, and
+diff --git a/nova/virt/libvirt/storage/lvm.py b/nova/virt/libvirt/storage/lvm.py
+index 2543305974..ecfee9da1d 100644
+--- a/nova/virt/libvirt/storage/lvm.py
++++ b/nova/virt/libvirt/storage/lvm.py
+@@ -109,7 +109,7 @@ def list_volumes(vg):
+             : ['volume-aaa', 'volume-bbb', 'volume-ccc']
+     """
+     out, err = nova.privsep.fs.lvlist(vg)
+-    return [line.strip() for line in out.splitlines()]
++    return [line.strip() for line in out.splitlines() if line.strip()]
+ 
+ 
+ def volume_info(path):
+@@ -178,12 +178,13 @@ def clear_volume(path):
+                           shred=(CONF.libvirt.volume_clear == 'shred'))
+ 
+ 
+-def remove_volumes(paths):
++def remove_volumes(paths, clear=True):
+     """Remove one or more logical volume."""
+ 
+     errors = []
+     for path in paths:
+-        clear_volume(path)
++        if clear:
++            clear_volume(path)
+         try:
+             nova.privsep.fs.lvremove(path)
+         except processutils.ProcessExecutionError as exp:
+-- 
+2.43.0
+
