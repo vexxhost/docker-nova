@@ -24,7 +24,7 @@ uv pip install \
         /src/nova
 EOF
 
-FROM ghcr.io/vexxhost/python-base:zed@sha256:ba68098ab81b30e454a039fcbe6cde3a8ba5289cc8a6dea5c630f7db59da7a30
+FROM ghcr.io/vexxhost/python-base:zed@sha256:bc502cf82e6d7ff36077bb7f4591e42f38f1a450f8c5f34744eee3b2dd12d165
 RUN \
     groupadd -g 42424 nova && \
     useradd -u 42424 -g 42424 -M -d /var/lib/nova -s /usr/sbin/nologin -c "Nova User" nova && \
