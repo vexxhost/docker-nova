@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Atmosphere-Rebuild-Time: 2024-12-17T01:27:44Z
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2024.2@sha256:dc79ab7fa619f8c0ae2b578a7c698ad978e4fc8b5728ede2ee1899ee1a0f0949 AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2024.2@sha256:f4728e9315921c91957f3d09995bf267d47f06a18bfbdb9f914cc7e94a031993 AS build
 RUN --mount=type=bind,from=nova,source=/,target=/src/nova,readwrite \
     --mount=type=bind,from=nova-scheduler-filters,source=/,target=/src/nova-scheduler-filters,readwrite <<EOF bash -xe
 uv pip install \
@@ -17,7 +17,7 @@ ADD --chmod=644 \
     https://github.com/storpool/storpool-openstack-integration/raw/master/drivers/os_brick/openstack/caracal/storpool.py \
     /var/lib/openstack/lib/python3.12/site-packages/os_brick/initiator/connectors/storpool.py
 
-FROM ghcr.io/vexxhost/python-base:2024.2@sha256:606ee974b6ac2c98dd03482c16cdbf063989ab3674809e3d1010ae72d7a45de1
+FROM ghcr.io/vexxhost/python-base:2024.2@sha256:86dbe3c1a7b213e448488cb2c32191608fab6386858f0bbdbe84afb1d884e03b
 RUN \
     groupadd -g 42424 nova && \
     useradd -u 42424 -g 42424 -M -d /var/lib/nova -s /usr/sbin/nologin -c "Nova User" nova && \
