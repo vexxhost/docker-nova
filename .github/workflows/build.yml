@@ -20,7 +20,7 @@ jobs:
       - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/nova
-          ref: d2c03ed743d39eba68584926b6b7fb5110985d0c # stable/2025.2
+          ref: bbcee9573b0a0092f85db8bf254299d71c1edda6 # stable/2025.2
 
       - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
