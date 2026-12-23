@@ -1,0 +1,122 @@
+From 172aaa11a8c7035d7f2e6e32652fafe780d4b28b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Mathieu=20Gagn=C3=A9?= <mgagne@calavera.ca>
+Date: Mon, 30 Nov 2026 21:26:45 +0000
+Subject: [PATCH] UPSTREAM: <carry>: Revert "Revert "[libvirt] Live migration
+ fails when config_drive_format=iso9660""
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This reverts commit 5827c0124693e9a66d3d0f356ad88300cc3ec554.
+
+libvirt doesn't copy read-only disks during block live migration, so
+the removed pre-copy was the only thing transferring an iso9660
+config drive. Without it, the config drive on the destination is the
+empty placeholder created by _create_images_and_backing(), and its
+content is lost.
+
+Also update the inline comment to explain why the copy is still
+needed.
+Closes-Bug: #2173147
+
+Assisted-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I2dfd6bb1a196de7b30d47dd80ff3bb739af1f098
+Signed-off-by: Mathieu Gagné <mgagne@calavera.ca>
+(cherry picked from commit 2a7597a5954ec89d98681b64ae540c98d480495a)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ nova/tests/unit/virt/libvirt/test_driver.py         | 12 +++++++++++-
+ nova/virt/libvirt/driver.py                         | 13 +++++++++++++
+ ...onfig-drive-live-migration-a1b7d0f050f00cfd.yaml | 12 ++++++++++++
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+ create mode 100644 releasenotes/notes/bug-2173147-libvirt-config-drive-live-migration-a1b7d0f050f00cfd.yaml
+
+diff --git a/nova/tests/unit/virt/libvirt/test_driver.py b/nova/tests/unit/virt/libvirt/test_driver.py
+index 74386ef24c..8c0c24ee5e 100644
+--- a/nova/tests/unit/virt/libvirt/test_driver.py
++++ b/nova/tests/unit/virt/libvirt/test_driver.py
+@@ -15472,14 +15472,22 @@ class LibvirtConnTestCase(test.NoDBTestCase,
+         mock_plug.assert_called_once_with(test.MatchType(objects.Instance),
+                                           nw_info)
+ 
++    @mock.patch.object(os, 'mkdir')
++    @mock.patch('nova.virt.libvirt.utils.get_instance_path_at_destination')
++    @mock.patch('nova.virt.libvirt.driver.remotefs.'
++                'RemoteFilesystem.copy_file')
+     @mock.patch('nova.virt.driver.block_device_info_get_mapping')
+     @mock.patch('nova.virt.configdrive.required_by', return_value=True)
+     def test_pre_live_migration_block_with_config_drive_success(
+-            self, mock_required_by, block_device_info_get_mapping):
++            self, mock_required_by, block_device_info_get_mapping,
++            mock_copy_file, mock_get_instance_path, mock_mkdir):
+         self.flags(config_drive_format='iso9660')
+         vol = {'block_device_mapping': [
+                   {'connection_info': 'dummy', 'mount_device': '/dev/sda'},
+                   {'connection_info': 'dummy', 'mount_device': '/dev/sdb'}]}
++        fake_instance_path = os.path.join(cfg.CONF.instances_path,
++                                          '/fake_instance_uuid')
++        mock_get_instance_path.return_value = fake_instance_path
+ 
+         drvr = libvirt_driver.LibvirtDriver(fake.FakeVirtAPI(), False)
+ 
+@@ -15489,6 +15497,7 @@ class LibvirtConnTestCase(test.NoDBTestCase,
+         migrate_data.is_shared_block_storage = False
+         migrate_data.block_migration = True
+         migrate_data.instance_relative_path = 'foo'
++        src = "%s:%s/disk.config" % (instance.host, fake_instance_path)
+ 
+         result = drvr.pre_live_migration(
+             self.context, instance, vol, [], None, migrate_data)
+@@ -15499,6 +15508,7 @@ class LibvirtConnTestCase(test.NoDBTestCase,
+                 {'connection_info': 'dummy', 'mount_device': '/dev/sdb'}
+             ]}
+         )
++        mock_copy_file.assert_called_once_with(src, fake_instance_path)
+ 
+         migrate_data.graphics_listen_addrs_vnc = '127.0.0.1'
+         migrate_data.graphics_listen_addrs_spice = '127.0.0.1'
+diff --git a/nova/virt/libvirt/driver.py b/nova/virt/libvirt/driver.py
+index 0c33f19471..6bac27fe46 100644
+--- a/nova/virt/libvirt/driver.py
++++ b/nova/virt/libvirt/driver.py
+@@ -11644,6 +11644,19 @@ class LibvirtDriver(driver.ComputeDriver):
+                 self._create_images_and_backing(
+                     context, instance, instance_dir, disk_info,
+                     fallback_from_host=instance.host)
++                if (configdrive.required_by(instance) and
++                        CONF.config_drive_format == 'iso9660'):
++                    # NOTE: An iso9660 config drive is a read-only cdrom and
++                    # libvirt doesn't copy read-only disks during a block
++                    # migration: _live_migration_copy_disk_paths() leaves them
++                    # out of migrate_disks, and libvirt refuses to migrate
++                    # read-only disks anyway. Copy it before the migration,
++                    # otherwise the guest gets the empty disk.config created
++                    # by _create_images_and_backing() above and the config
++                    # drive content is lost.
++                    # Please see bug/1246201 and bug/2173147 for more details.
++                    src = "%s:%s/disk.config" % (instance.host, instance_dir)
++                    self._remotefs.copy_file(src, instance_dir)
+ 
+             if not is_block_migration:
+                 # NOTE(angdraug): when block storage is shared between source
+diff --git a/releasenotes/notes/bug-2173147-libvirt-config-drive-live-migration-a1b7d0f050f00cfd.yaml b/releasenotes/notes/bug-2173147-libvirt-config-drive-live-migration-a1b7d0f050f00cfd.yaml
+new file mode 100644
+index 0000000000..0d88de4528
+--- /dev/null
++++ b/releasenotes/notes/bug-2173147-libvirt-config-drive-live-migration-a1b7d0f050f00cfd.yaml
+@@ -0,0 +1,12 @@
++---
++fixes:
++  - |
++    Fixed `bug 2173147`_ where the content of an iso9660 config drive was
++    lost during a block live migration with the libvirt driver. Since the
++    31.0.0 (2025.1) release, the config drive on the destination host was
++    left empty, because libvirt doesn't copy read-only disks. The config
++    drive is now copied from the source host before the migration starts,
++    as it was before 31.0.0. This requires the destination host to reach
++    the source host over SSH using its host name.
++
++    .. _bug 2173147: https://bugs.launchpad.net/nova/+bug/2173147
+-- 
+2.43.0
+
